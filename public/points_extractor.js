@@ -90,7 +90,9 @@ export function parseMeshJson(data) {
             blockName    = meshItem.DuongLoName || blockName;
             // LayerType = new format; SubType = old format
             const sub    = (meshItem.LayerType || meshItem.SubType || '').toLowerCase();
-            duongLoLayer = sub === 'tietdien' ? 'tiet dien' : 'nen';
+            // TietDien (tunnel outline), Cong (drain trench under the floor) and DuongRay (rail
+            // track) are drawn in the tiết diện's local frame; everything else is a route.
+            duongLoLayer = { tietdien: 'tiet dien', cong: 'cong', duongray: 'duong ray' }[sub] || 'nen';
         }
         meshItem.FlattenedVertices.forEach(vertex => {
           const x = vertex[0];
@@ -140,7 +142,7 @@ export function parseMeshJson(data) {
           // non-decomposable Đ/đ character.
           const isClosed         = meshItem.IsClosed === true;
           const isDutGay          = rawType.includes('ut gay');
-          const isLoai2TietDien   = isLoai2 && (meshItem.SubType === 'TietDien' || meshItem.LayerType === 'TietDien');
+          const isLoai2TietDien   = isLoai2 && ['tiet dien', 'cong', 'duong ray'].includes(duongLoLayer);
           if ((isDutGay || isLoai2TietDien) && isClosed && currentSegment.length >= 2) {
               const first = currentSegment[0];
               currentSegment.push(new THREE.Vector3(first.x, first.y, first.z));

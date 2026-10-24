@@ -122,6 +122,7 @@ function splitMaterials(geom, isStartFloating, isEndFloating, startPt, endPt) {
     const cap1Indices = [];  // Junction caps (Solid wall)
     const wallIndices = [];  // Sides
     const floorIndices = []; // Floor
+    const trenchIndices = []; // Cống trench cut into the floor (kept as its own group)
     
     const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
     const ab = new THREE.Vector3(), ac = new THREE.Vector3(), faceNormal = new THREE.Vector3();
@@ -144,6 +145,8 @@ function splitMaterials(geom, isStartFloating, isEndFloating, startPt, endPt) {
                 if (floating) cap0Indices.push(a, b, c);
                 else cap1Indices.push(a, b, c);
             }
+        } else if (g.materialIndex === 3) { // Trench
+            for (let i = g.start; i < g.start + g.count; i++) trenchIndices.push(oldIdx[i]);
         } else { // Sides
             for (let i = g.start; i < g.start + g.count; i += 3) {
                 const a = oldIdx[i], b = oldIdx[i+1], c = oldIdx[i+2];
@@ -179,7 +182,13 @@ function splitMaterials(geom, isStartFloating, isEndFloating, startPt, endPt) {
         newIndices.push(...floorIndices);
         newGroups.push({ start, count: floorIndices.length, materialIndex: 2 });
     }
-    
+    // Group 3: Cống trench
+    if (trenchIndices.length > 0) {
+        const start = newIndices.length;
+        newIndices.push(...trenchIndices);
+        newGroups.push({ start, count: trenchIndices.length, materialIndex: 3 });
+    }
+
     geom.setIndex(newIndices);
     geom.groups = newGroups;
 }
@@ -330,19 +339,73 @@ function simplifyClosed(P, tol) {
     return [...A.slice(0, -1), ...B.slice(0, -1)];
 }
 
-// Tiết diện polyline → CCW outline centred on x, floor at y = 0 (the route is the floor line).
-function buildProfile(td) {
-    let pts = td.map(p => [p.x, p.y]);
+// Closed local-frame polyline → [x, y] pairs without the repeated closing point.
+function outlinePoints(seg) {
+    const pts = seg.map(p => [p.x, p.y]);
     const first = pts[0], last = pts[pts.length - 1];
-    if (Math.abs(first[0] - last[0]) < 1e-4 && Math.abs(first[1] - last[1]) < 1e-4) pts.pop();
+    if (pts.length > 1 && Math.abs(first[0] - last[0]) < 1e-4 && Math.abs(first[1] - last[1]) < 1e-4) pts.pop();
+    return pts;
+}
+
+// The frame a tiết diện and its Cống / DuongRay are drawn in: centre x, floor y and drawing unit.
+// Tiết diện drawn in decimetres (a tunnel wider than 20 units) are scaled to metres.
+function sectionFrame(td) {
+    const pts = outlinePoints(td);
     const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
-    const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = Math.min(...ys);
-    pts = simplifyClosed(pts.map(([x, y]) => [x - cx, y - cy]), PROFILE_TOL);
+    const width = Math.max(...xs) - Math.min(...xs);
+    const scale = width > 20 ? 0.1 : 1;
+    if (scale !== 1)
+        console.log(`[DuongLo] tiết diện "${td.tietDienName}" is ${width.toFixed(1)} units wide — read as decimetres (× 0.1)`);
+    return { cx: (Math.min(...xs) + Math.max(...xs)) / 2, cy: Math.min(...ys), scale };
+}
+
+// Cut a Cống (drain trench) into the tunnel outline's floor: the trench's top corners sit on the
+// floor line, so the floor edge they lie on is replaced by floor → down the trench → floor.
+// Both outlines are in the tiết diện's raw frame. Returns null if the trench doesn't fit.
+function insertTrench(outline, trench, floorY) {
+    // CAD snapping isn't exact (td2's Cống top is 0.0017 units under its floor), so a corner
+    // counts as on the floor within 2 % of the trench's depth, and is then snapped onto it.
+    const depth = floorY - Math.min(...trench.map(p => p[1]));
+    const tol = Math.max(1e-3, 0.02 * depth);
+    const onFloor = trench.map((p, i) => Math.abs(p[1] - floorY) < tol ? i : -1).filter(i => i >= 0);
+    if (onFloor.length !== 2) return null;
+    trench = trench.map((p, i) => onFloor.includes(i) ? [p[0], floorY] : p);
+    let [ia, ib] = onFloor;
+    if (trench[ia][0] > trench[ib][0]) [ia, ib] = [ib, ia];               // ia = left corner
+    // the way round the trench from left to right corner that goes below the floor
+    const walk = step => { const out = [trench[ia]]; for (let i = ia; i !== ib;) { i = (i + step + trench.length) % trench.length; out.push(trench[i]); } return out; };
+    const path = [walk(1), walk(-1)].find(p => p.slice(1, -1).some(q => q[1] < floorY - tol) && p.slice(1, -1).every(q => q[1] < floorY + tol));
+    if (!path) return null;
+    const xa = trench[ia][0], xb = trench[ib][0];
+    for (let i = 0; i < outline.length; i++) {
+        const P = outline[i], Q = outline[(i + 1) % outline.length];
+        if (Math.abs(P[1] - floorY) > tol || Math.abs(Q[1] - floorY) > tol) continue;
+        if (Math.min(P[0], Q[0]) > xa + tol || Math.max(P[0], Q[0]) < xb - tol) continue;
+        const notch = P[0] < Q[0] ? path : [...path].reverse();
+        return [...outline.slice(0, i + 1), ...notch, ...outline.slice(i + 1)];
+    }
+    return null;
+}
+
+// Tiết diện polyline → CCW outline centred on x, floor at y = 0 (the route is the floor line).
+// `frame` places Cống / DuongRay outlines in their tiết diện's frame; `trench` (raw Cống points)
+// is cut into the floor, and its edges are marked so they can get their own material.
+function buildProfile(td, { frame = sectionFrame(td), trench = null } = {}) {
+    let pts = outlinePoints(td);
+    if (trench) {
+        const cut = insertTrench(pts, trench, frame.cy);
+        if (cut) pts = cut;
+        else console.warn(`[DuongLo] Cống of "${td.tietDienName}" does not sit on the tiết diện's floor — trench skipped`);
+    }
+    const { cx, cy, scale } = frame;
+    pts = simplifyClosed(pts.map(([x, y]) => [(x - cx) * scale, (y - cy) * scale]), PROFILE_TOL);
     let contour = pts.map(([x, y]) => new THREE.Vector2(x, y));
     if (THREE.ShapeUtils.isClockWise(contour)) contour = contour.reverse();
+    // an edge below the floor line belongs to the trench
+    const trenchEdge = contour.map((p, j) => trench !== null && (p.y + contour[(j + 1) % contour.length].y) / 2 < -1e-4);
     // how far the outline reaches from the route: sets how much a sharp bend must be rounded
-    const extent = Math.max(...contour.map(p => Math.max(Math.abs(p.x), p.y)));
-    return { contour, extent, faces: THREE.ShapeUtils.triangulateShape(contour, []) };
+    const extent = Math.max(...contour.map(p => Math.max(Math.abs(p.x), Math.abs(p.y))));
+    return { contour, extent, trenchEdge, faces: THREE.ShapeUtils.triangulateShape(contour, []) };
 }
 
 // Replace each bend sharper than MAX_TURN_DEG by a circular arc sampled every ≤ MAX_TURN_DEG.
@@ -406,13 +469,14 @@ function sweepProfile(route, profile) {
             pos.set([p.x, p.y, p.z], (r * N + j) * 3);
         }
     }
-    // walls (outward for a CCW outline), then the two end caps
-    const index = [];
+    // walls (outward for a CCW outline), then trench walls, then the two end caps
+    const walls = [], trench = [];
     for (let r = 0; r < R - 1; r++)
         for (let j = 0; j < N; j++) {
             const a = r * N + j, b = r * N + (j + 1) % N, c = (r + 1) * N + (j + 1) % N, d = (r + 1) * N + j;
-            index.push(a, b, c, a, c, d);
+            (profile.trenchEdge?.[j] ? trench : walls).push(a, b, c, a, c, d);
         }
+    const index = [...walls, ...trench];
     const wallCount = index.length;
     const area2 = ([i, j, l]) => (contour[j].x - contour[i].x) * (contour[l].y - contour[i].y)
                               - (contour[l].x - contour[i].x) * (contour[j].y - contour[i].y);
@@ -426,7 +490,8 @@ function sweepProfile(route, profile) {
     geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geom.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(R * N * 2), 2));
     geom.setIndex(index);
-    geom.addGroup(0, wallCount, 1);
+    geom.addGroup(0, walls.length, 1);
+    if (trench.length) geom.addGroup(walls.length, trench.length, 3);
     geom.addGroup(wallCount, index.length - wallCount, 0);
     geom.computeVertexNormals();
     return geom;
@@ -443,20 +508,30 @@ function reportZSpikes(seg, route, offset) {
     }
 }
 
-function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset, allPaths) {
-    const brushes = [];
-    if (!nenSegs.length || !tietDienSegs.length) return brushes;
+// Returns { brushes, rails }: tunnel brushes for the CSG union, and rail-track geometries
+// (solid, inside the tunnel) that are drawn as they are.
+function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset, allPaths, congSegs = [], railSegs = []) {
+    const brushes = [], rails = [];
+    if (!nenSegs.length || !tietDienSegs.length) return { brushes, rails };
 
-    const profiles = new Map();
+    const profiles = new Map(), railProfiles = new Map();
     let fallbackName = null;
     for (const td of tietDienSegs) {
-        profiles.set(td.tietDienName, buildProfile(td));
+        const frame = sectionFrame(td);
+        const cong = congSegs.find(c => c.tietDienName === td.tietDienName);
+        profiles.set(td.tietDienName, buildProfile(td, { frame, trench: cong ? outlinePoints(cong) : null }));
+        railProfiles.set(td.tietDienName, railSegs.filter(s => s.tietDienName === td.tietDienName)
+            .map(s => buildProfile(s, { frame })));
         if (fallbackName === null) fallbackName = td.tietDienName;
     }
+    for (const s of [...congSegs, ...railSegs])
+        if (!profiles.has(s.tietDienName))
+            console.warn(`[DuongLo] ${s.duongLoLayer === 'cong' ? 'Cống' : 'Đường ray'} "${s.tietDienName}" has no tiết diện of that name — not drawn`);
 
     for (const nenSeg of nenSegs) {
         if (nenSeg.length < 2) continue;
         let profile = profiles.get(nenSeg.tietDienName);
+        let railSet = railProfiles.get(nenSeg.tietDienName) || [];
         if (!profile) {
             console.warn(`[DuongLo] ${nenSeg.doanName || nenSeg.handle}: tiết diện "${nenSeg.tietDienName}" is not in the file — drawn with "${fallbackName}" instead`);
             profile = profiles.get(fallbackName);
@@ -467,7 +542,10 @@ function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset,
         if (pts.length < 2) continue;
         reportZSpikes(nenSeg, pts, globalOffset);
 
-        const geom = sweepProfile(roundSharpBends(pts, profile.extent), profile);
+        const route = roundSharpBends(pts, profile.extent);
+        const geom = sweepProfile(route, profile);
+        // rails follow exactly the same rings as the tunnel they sit in
+        for (const rp of railSet) rails.push(sweepProfile(route, rp));
 
         const startPt = pts[0];
         const endPt = pts[pts.length - 1];
@@ -483,15 +561,18 @@ function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset,
         brushes.push(brush);
     }
 
-    return brushes;
+    return { brushes, rails };
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 export function buildDuongLoMesh(rawDataSegments, meshGroup, wallHeight = 0) {
+    // Origin for the tunnel meshes: a point on a route (tiết diện / Cống / DuongRay are in a local
+    // drawing frame), so vertex positions stay small and keep their precision in Float32.
+    const LOCAL_FRAME = ['tiet dien', 'cong', 'duong ray'];
     let globalOffset = null;
     for (const seg of rawDataSegments) {
-        if (!seg.isDuongLo) continue;
+        if (!seg.isDuongLo || LOCAL_FRAME.includes(seg.duongLoLayer)) continue;
         if (!globalOffset && seg.length) globalOffset = seg[0].clone();
     }
     if (!globalOffset) globalOffset = new THREE.Vector3(0, 0, 0);
@@ -500,14 +581,16 @@ export function buildDuongLoMesh(rawDataSegments, meshGroup, wallHeight = 0) {
     for (const seg of rawDataSegments) {
         if (!seg.isDuongLo) continue;
         const name = seg.blockName || '__default__';
-        if (!tunnels.has(name)) tunnels.set(name, { nen: [], noc: [], bien: [], tietDien: [] });
+        if (!tunnels.has(name)) tunnels.set(name, { nen: [], noc: [], bien: [], tietDien: [], cong: [], duongRay: [] });
         const t     = tunnels.get(name);
         const layer = seg.duongLoLayer || '';
-        
+
         if      (layer === 'nen')       t.nen.push(seg);
         else if (layer === 'noc')       t.noc.push(seg);
         else if (layer === 'bien')      t.bien.push(seg);
         else if (layer === 'tiet dien') t.tietDien.push(seg);
+        else if (layer === 'cong')      t.cong.push(seg);
+        else if (layer === 'duong ray') t.duongRay.push(seg);
     }
     
     // ── Pre-calculate Network Skeletons ──
@@ -527,7 +610,7 @@ export function buildDuongLoMesh(rawDataSegments, meshGroup, wallHeight = 0) {
     if (old) {
         old.traverse(o => {
             if (o.geometry) o.geometry.dispose();
-            if (o.material) o.material.dispose();
+            if (o.material) [].concat(o.material).forEach(m => m.dispose());   // tunnel meshes use a material array
         });
         meshGroup.remove(old);
     }
@@ -541,19 +624,23 @@ export function buildDuongLoMesh(rawDataSegments, meshGroup, wallHeight = 0) {
     // on near-coplanar faces from Float32 rounding at junctions. CDT uses scale-relative tolerances.
     evaluator.useCDTClipping = true;
 
-    // ── The 3 Material Slots ──
+    // ── Material slots: 0 hidden caps, 1 walls, 2 floor, 3 Cống trench ──
     const capMaterial = new THREE.MeshBasicMaterial({ visible: false });
     const wallMaterial = new THREE.MeshBasicMaterial({ color: 0x4488cc, side: THREE.DoubleSide });
     const floorMaterial = new THREE.MeshBasicMaterial({ color: 0xc89060, side: THREE.DoubleSide });
-    const materials = [capMaterial, wallMaterial, floorMaterial];
+    const trenchMaterial = new THREE.MeshBasicMaterial({ color: 0x3f6b4a, side: THREE.DoubleSide });
+    const materials = [capMaterial, wallMaterial, floorMaterial, trenchMaterial];
+    const railMaterial = new THREE.MeshBasicMaterial({ color: 0x9aa1a8 });
+    const railEdgeMaterial = new THREE.LineBasicMaterial({ color: 0x2b2f33 });
 
-    const allBrushes = [];
+    const allBrushes = [], allRails = [];
 
-    for (const [tunnelName, { nen, noc, bien, tietDien }] of tunnels) {
+    for (const [tunnelName, { nen, noc, bien, tietDien, cong, duongRay }] of tunnels) {
         if (tietDien.length > 0) {
             if (!nen.length) continue;
-            const brushes = generateLoai2Geometries(nen, tietDien, materials, globalOffset, allSkeletonPaths);
+            const { brushes, rails } = generateLoai2Geometries(nen, tietDien, materials, globalOffset, allSkeletonPaths, cong, duongRay);
             allBrushes.push(...brushes);
+            allRails.push(...rails);
             
         } else if (noc.length > 0 && bien.length >= 2) {
             const sorted = [...bien].sort((A, B) => {
@@ -610,4 +697,38 @@ export function buildDuongLoMesh(rawDataSegments, meshGroup, wallHeight = 0) {
         mesh.updateMatrixWorld(true);
         grp.add(mesh);
     });
+
+    // Rail tracks: solid steel inside the tunnel, not part of the union. Outlined edges show the
+    // rail and sleeper shape, since the unlit material alone draws a flat silhouette.
+    allRails.forEach((geom, k) => {
+        geom.clearGroups();
+        const mesh = new THREE.Mesh(geom, railMaterial);
+        mesh.name = `DuongLo_Rail_${k}`;
+        mesh.position.copy(globalOffset);
+        mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geom, 30), railEdgeMaterial));
+        mesh.updateMatrixWorld(true);
+        grp.add(mesh);
+    });
+    if (allRails.length) console.log(`[DuongLo] ${allRails.length} rail track(s) drawn`);
+    applySeeThrough(grp);
+}
+
+// See-through tunnel walls, so the rails and the Cống trench inside can be seen from outside.
+let seeThrough = false;
+function applySeeThrough(grp) {
+    grp.traverse(o => {
+        if (!o.isMesh || !Array.isArray(o.material)) return;          // tunnel meshes only, not rails
+        o.material.forEach((m, i) => {
+            if (i === 0) return;                                       // hidden caps stay hidden
+            m.transparent = seeThrough;
+            m.opacity = seeThrough ? 0.3 : 1;
+            m.depthWrite = !seeThrough;
+            m.needsUpdate = true;
+        });
+    });
+}
+export function setDuongLoSeeThrough(meshGroup, on) {
+    seeThrough = on;
+    const grp = meshGroup.getObjectByName('DuongLo_Meshes');
+    if (grp) applySeeThrough(grp);
 }

@@ -11,7 +11,7 @@ import { buildViaSolid, computeViaSolidVolumes } from './via_solid.js';
 import { setupTypeToggles } from './type_toggles.js';
 import { setupClipTest } from './clip_test.js';
 import { buildSlice, renderSlices, exportDxf, AXIS_MAP } from './slicer_ui.js';
-import { buildDuongLoMesh } from './duong_lo_mesher.js';
+import { buildDuongLoMesh, setDuongLoSeeThrough } from './duong_lo_mesher.js';
 import { trimToBoundaries } from './boundary_trim.js';
 
 let geometry, camera, line, scene, meshGroup
@@ -95,6 +95,15 @@ function initThreeJS() {
     buildLoBtn.addEventListener('click', () => {
       const wallH = parseFloat(document.getElementById('lo-wall-height')?.value) || 0;
       buildDuongLoMesh(rawDataSegments, meshGroup, wallH);
+    });
+  }
+  const seeThroughBtn = document.getElementById('lo-seethrough-btn');
+  if (seeThroughBtn) {
+    let on = false;
+    seeThroughBtn.addEventListener('click', () => {
+      on = !on;
+      setDuongLoSeeThrough(meshGroup, on);
+      seeThroughBtn.innerText = `See-through: ${on ? 'On' : 'Off'}`;
     });
   }
   // ----- SLICE BUTTON -----
@@ -262,8 +271,8 @@ function buildLineObjects(segments) {
   const buckets = new Map();
   segments.forEach((seg, index) => {
     if (seg.length < 2) return; // single points draw nothing as a line
-    // TietDien vertices are in local CAD block space, not world coords — exclude from scene
-    if (seg.isDuongLo && seg.duongLoLayer === 'tiet dien') return;
+    // TietDien / Cong / DuongRay vertices are in local CAD block space, not world coords — exclude from scene
+    if (seg.isDuongLo && ['tiet dien', 'cong', 'duong ray'].includes(seg.duongLoLayer)) return;
     const kind = seg.isDuongLo ? 'duongLo' : seg.isStitchRegion ? 'stitch' : seg.isBoundary ? 'boundary' : 'line';
     const key = `${kind}|${seg.featureType || ''}|${seg.isDuongLo ? seg.duongLoLayer : ''}`;
     if (!buckets.has(key)) buckets.set(key, { kind, seg, items: [], nVerts: 0 });
