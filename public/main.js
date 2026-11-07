@@ -11,7 +11,7 @@ import { buildViaSolid, computeViaSolidVolumes } from './via_solid.js';
 import { setupTypeToggles } from './type_toggles.js';
 import { setupClipTest } from './clip_test.js';
 import { buildSlice, renderSlices, exportDxf, AXIS_MAP } from './slicer_ui.js';
-import { buildDuongLoMesh, setDuongLoSeeThrough } from './duong_lo_mesher.js';
+import { buildDuongLoMesh, setDuongLoSeeThrough, setDuongLoJunctions } from './duong_lo_mesher.js';
 import { trimToBoundaries } from './boundary_trim.js';
 
 let geometry, camera, line, scene, meshGroup
@@ -80,6 +80,16 @@ function initThreeJS() {
   if (hybridBtn) {
     hybridBtn.addEventListener('click', () => buildCgalMesh(rawDataSegments, meshGroup, { ...meshOpts(), hybrid: true }));
   }
+  const circleBtn = document.getElementById('circle-stitch-btn');
+  if (circleBtn) {
+    circleBtn.addEventListener('click', () => {
+      if (!rawDataSegments.some(s => s.isCircle || (s.isStitchRegion && !Number.isFinite(s.stitchZMin)))) {
+        alert('No circle found in this file. Add a closed circle polyline or an IsStitchRegion entity.');
+        return;
+      }
+      buildCgalMesh(rawDataSegments, meshGroup, { ...meshOpts(), hybrid: true, circleStitch: true });
+    });
+  }
   // ----- VIA SOLID BUTTON -----
   const viaSolidBtn = document.getElementById('via-solid-btn');
   if (viaSolidBtn) {
@@ -95,6 +105,19 @@ function initThreeJS() {
     buildLoBtn.addEventListener('click', () => {
       const wallH = parseFloat(document.getElementById('lo-wall-height')?.value) || 0;
       buildDuongLoMesh(rawDataSegments, meshGroup, wallH);
+    });
+  }
+  const junctionsBtn = document.getElementById('lo-junctions-btn');
+  if (junctionsBtn) {
+    let on = true;
+    junctionsBtn.addEventListener('click', () => {
+      on = !on;
+      setDuongLoJunctions(on);
+      junctionsBtn.innerText = `Junctions: ${on ? 'On' : 'Off'}`;
+      if (meshGroup.getObjectByName('DuongLo_Meshes')) {   // rebuild if the tunnels are shown
+        const wallH = parseFloat(document.getElementById('lo-wall-height')?.value) || 0;
+        buildDuongLoMesh(rawDataSegments, meshGroup, wallH);
+      }
     });
   }
   const seeThroughBtn = document.getElementById('lo-seethrough-btn');

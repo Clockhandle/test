@@ -33,6 +33,19 @@ Left out, with a console warning: contours that don't end on the boundary and ar
 121–147 band in test 5). Closed loops (pits and peaks) go to CGAL as contours. If no contour runs boundary
 to boundary, the mesher falls back to the old capsules around crossings.
 
+## Circle Stitch button
+
+Stitches inside a circle and uses CGAL everywhere else. Unlike a polygon region under **Hybrid Mesh**, the
+circle may cross the boundary or a slit, so it works on folds that reach the edge (test 4).
+
+The circle is an `IsStitchRegion` closed polyline, or an unflagged closed polyline whose radii are all within
+1% of the mean. An `IsStitchRegion` can be any simple closed shape, concave included, but not one that crosses
+itself or has a hole; other shapes must carry the flag, since a bare closed polyline could be a contour around
+a pit. Strips are cut at the rim, and each piece inside gets `uniformStitch` from its longest contour
+run to the rest of its outline. A piece whose stitch leaves its outline, or misses its area by more than 3%,
+goes to CGAL and is counted as `circleCgal`. Folded strips outside the circle are still stitched as in strip
+mode. Lines from **Draw Boundary** are not used.
+
 ## Stitch region entity
 
 ```jsonc

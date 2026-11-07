@@ -25,6 +25,19 @@ export async function setupFileInput(onDataLoaded) {
   });
 }
 
+// True when the points sit on a circle: every radius within 1% of the mean. Tight on purpose, so
+// a closed contour around a pit is not mistaken for one.
+function isCircleShape(pts0) {
+  // A repeated closing point would pull the centre off and fail the radius check.
+  const pts = pts0.length > 1 && pts0[0].x === pts0[pts0.length - 1].x && pts0[0].y === pts0[pts0.length - 1].y ? pts0.slice(0, -1) : pts0;
+  if (pts.length < 8) return false;
+  const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+  const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+  const radii = pts.map(p => Math.hypot(p.x - cx, p.y - cy));
+  const mean = radii.reduce((s, r) => s + r, 0) / radii.length;
+  return mean > 0 && radii.every(r => Math.abs(r - mean) / mean <= 0.01);
+}
+
 // Turn the exported AutoCAD JSON (array of entities) into line segments: arrays of
 // THREE.Vector3 carrying the entity's flags (isBoundary, featureType, …) as properties.
 export function parseMeshJson(data) {
@@ -154,6 +167,9 @@ export function parseMeshJson(data) {
             currentSegment.stitchZMin     = stitchZMin;
             currentSegment.stitchZMax     = stitchZMax;
           }
+          // A closed, unflagged polyline that is a true circle (Circle Stitch treats it as a region).
+          if (meshItem.IsClosed === true && !isBoundary && !isHole && !isBreakLine && !isStitchRegion && isCircleShape(currentSegment))
+            currentSegment.isCircle = true;
           currentSegment.isBreakLine  = isBreakLine;
           currentSegment.isBemat      = isBemat;
           currentSegment.isDuongLo    = isDuongLo;

@@ -508,57 +508,194 @@ function reportZSpikes(seg, route, offset) {
     }
 }
 
+// ── Junctions (prototype) ───────────────────────────────────────────────────
+// A route end that lands inside another route of the same đường lò is a junction: the joining
+// branch is cut back by a clearance so its rails and Cống stop at the host's wall, its shell
+// carries on to the junction point without the trench, and connector pieces join the branch's
+// tracks and trench into the host's (a simplified turnout and a drain inlet).
+let junctionsEnabled = true;
+export function setDuongLoJunctions(on) { junctionsEnabled = on; }
+
+const JUNCTION_TOUCH = 0.1;     // m — a route end this close to another route joins it
+const JUNCTION_MARGIN = 0.3;    // m — extra cut-back beyond the host's wall
+const TOP_OVERLAP = 0.05;       // m — trench connectors reach this far above the floor to fuse
+
+const polyCum = pts => pts.reduce((c, p, i) => (c.push(i ? c[i - 1] + p.distanceTo(pts[i - 1]) : 0), c), []);
+function pointAt(pts, cum, s) {
+    s = THREE.MathUtils.clamp(s, 0, cum[cum.length - 1]);
+    let i = 1; while (i < pts.length - 1 && cum[i] < s) i++;
+    const t = (s - cum[i - 1]) / ((cum[i] - cum[i - 1]) || 1);
+    return { p: pts[i - 1].clone().lerp(pts[i], t), t: pts[i].clone().sub(pts[i - 1]).normalize() };
+}
+function closestOn(pts, cum, q) {
+    let best = { d: Infinity, s: 0 };
+    for (let i = 1; i < pts.length; i++) {
+        const c = new THREE.Vector3(); new THREE.Line3(pts[i - 1], pts[i]).closestPointToPoint(q, true, c);
+        const d = c.distanceTo(q);
+        if (d < best.d) best = { d, s: cum[i - 1] + c.distanceTo(pts[i - 1]) };
+    }
+    return best;
+}
+function cutPoly(pts, cum, s0, s1) {
+    const out = [pointAt(pts, cum, s0).p];
+    for (let i = 0; i < pts.length; i++) if (cum[i] > s0 + 1e-6 && cum[i] < s1 - 1e-6) out.push(pts[i].clone());
+    out.push(pointAt(pts, cum, s1).p);
+    return out;
+}
+// Level side axis of a ring with forward direction d — the same frame sweepProfile uses.
+const sideAxis = d => { const n = new THREE.Vector3(0, 0, 1).cross(d); return n.lengthSq() < 1e-10 ? new THREE.Vector3(1, 0, 0) : n.normalize(); };
+function bezier(A, dA, B, dB, n = 16) {
+    const k = A.distanceTo(B) * 0.4;
+    const C1 = A.clone().addScaledVector(dA, k), C2 = B.clone().addScaledVector(dB, -k);
+    return Array.from({ length: n + 1 }, (_, i) => {
+        const t = i / n, u = 1 - t;
+        return A.clone().multiplyScalar(u * u * u).addScaledVector(C1, 3 * u * u * t).addScaledVector(C2, 3 * u * t * t).addScaledVector(B, t * t * t);
+    });
+}
+// A profile from a ready CCW contour (Vector2[]), shifted sideways by -dx.
+function makeProfile(contour, { dx = 0, trenchEdge = false } = {}) {
+    const c = contour.map(p => new THREE.Vector2(p.x - dx, p.y));
+    return { contour: c, extent: Math.max(...c.map(p => Math.max(Math.abs(p.x), Math.abs(p.y)))),
+             trenchEdge: c.map(() => trenchEdge), faces: THREE.ShapeUtils.triangulateShape(c, []) };
+}
+const centreX = contour => (Math.min(...contour.map(p => p.x)) + Math.max(...contour.map(p => p.x))) / 2;
+
+// Everything drawn for one tiết diện: the shell with and without its trench, each rail track
+// (profile centred on the track, plus the track's offset), and the trench on its own.
+function buildSection(td, congSeg, railSegs) {
+    const frame = sectionFrame(td);
+    const shell = buildProfile(td, { frame, trench: congSeg ? outlinePoints(congSeg) : null });
+    const plain = buildProfile(td, { frame });
+    const tracks = railSegs.map(s => {
+        const p = buildProfile(s, { frame }), x = centreX(p.contour);
+        return { x, profile: makeProfile(p.contour, { dx: x }) };
+    });
+    let trench = null;
+    if (congSeg) {
+        // the trench as its own volume, reaching TOP_OVERLAP above the floor so it fuses with the
+        // shell without sharing a face: `inPlace` sits where it is drawn (swept along the tunnel
+        // route); `connector` is centred on the trench and 4 % narrower / 2 % shallower, so where it
+        // runs into a trench its walls never coincide with that trench's walls
+        const raw = buildProfile(congSeg, { frame }).contour.map(p => new THREE.Vector2(p.x, p.y > -1e-3 ? TOP_OVERLAP : p.y));
+        const x = centreX(raw);
+        const slim = raw.map(p => new THREE.Vector2(x + (p.x - x) * 0.96, p.y > 0 ? p.y : p.y * 0.98));
+        trench = { x, inPlace: makeProfile(raw, { trenchEdge: true }), connector: makeProfile(slim, { dx: x, trenchEdge: true }) };
+    }
+    return { shell, plain, tracks, trench, halfWidth: Math.max(...plain.contour.map(p => Math.abs(p.x))) };
+}
+
 // Returns { brushes, rails }: tunnel brushes for the CSG union, and rail-track geometries
 // (solid, inside the tunnel) that are drawn as they are.
 function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset, allPaths, congSegs = [], railSegs = []) {
     const brushes = [], rails = [];
     if (!nenSegs.length || !tietDienSegs.length) return { brushes, rails };
 
-    const profiles = new Map(), railProfiles = new Map();
+    const sections = new Map();
     let fallbackName = null;
     for (const td of tietDienSegs) {
-        const frame = sectionFrame(td);
-        const cong = congSegs.find(c => c.tietDienName === td.tietDienName);
-        profiles.set(td.tietDienName, buildProfile(td, { frame, trench: cong ? outlinePoints(cong) : null }));
-        railProfiles.set(td.tietDienName, railSegs.filter(s => s.tietDienName === td.tietDienName)
-            .map(s => buildProfile(s, { frame })));
+        sections.set(td.tietDienName, buildSection(td,
+            congSegs.find(c => c.tietDienName === td.tietDienName),
+            railSegs.filter(s => s.tietDienName === td.tietDienName)));
         if (fallbackName === null) fallbackName = td.tietDienName;
     }
     for (const s of [...congSegs, ...railSegs])
-        if (!profiles.has(s.tietDienName))
+        if (!sections.has(s.tietDienName))
             console.warn(`[DuongLo] ${s.duongLoLayer === 'cong' ? 'Cống' : 'Đường ray'} "${s.tietDienName}" has no tiết diện of that name — not drawn`);
 
+    // routes in mesh space
+    const routes = [];
     for (const nenSeg of nenSegs) {
         if (nenSeg.length < 2) continue;
-        let profile = profiles.get(nenSeg.tietDienName);
-        let railSet = railProfiles.get(nenSeg.tietDienName) || [];
-        if (!profile) {
+        let sec = sections.get(nenSeg.tietDienName);
+        if (!sec) {
             console.warn(`[DuongLo] ${nenSeg.doanName || nenSeg.handle}: tiết diện "${nenSeg.tietDienName}" is not in the file — drawn with "${fallbackName}" instead`);
-            profile = profiles.get(fallbackName);
+            sec = sections.get(fallbackName);
         }
-
         const pts = nenSeg.map(p => new THREE.Vector3(p.x, p.y, p.z).sub(globalOffset))
             .filter((p, i, a) => i === 0 || p.distanceToSquared(a[i - 1]) > 1e-12);
         if (pts.length < 2) continue;
         reportZSpikes(nenSeg, pts, globalOffset);
+        routes.push({ sec, pts, cum: polyCum(pts), name: nenSeg.doanName || nenSeg.handle, cut: [0, 0], join: [null, null] });
+    }
 
-        const route = roundSharpBends(pts, profile.extent);
+    // junctions: an end inside another route (not near its ends, which would be a continuation)
+    if (junctionsEnabled) for (const r of routes) {
+        const L = r.cum[r.cum.length - 1];
+        [0, 1].forEach(e => {
+            const q = e ? r.pts[r.pts.length - 1] : r.pts[0];
+            let best = null;
+            for (const h of routes) {
+                if (h === r) continue;
+                const c = closestOn(h.pts, h.cum, q), Lh = h.cum[h.cum.length - 1];
+                if (c.d < JUNCTION_TOUCH && c.s > 0.5 && c.s < Lh - 0.5 && (!best || c.d < best.d)) best = { host: h, s: c.s, d: c.d };
+            }
+            if (!best) return;
+            const toJ = e ? pointAt(r.pts, r.cum, L).t : pointAt(r.pts, r.cum, 0).t.negate();
+            const tH = pointAt(best.host.pts, best.host.cum, best.s).t;
+            // cut back until the whole branch width is outside the host's walls
+            const sin = Math.max(toJ.clone().cross(tH).length(), 0.3), cos = Math.abs(toJ.dot(tH));
+            r.cut[e] = Math.min((best.host.sec.halfWidth + r.sec.halfWidth * cos) / sin + JUNCTION_MARGIN, 0.45 * L);
+            r.join[e] = { ...best, toJ };
+        });
+    }
+    const joins = routes.flatMap(r => r.join.filter(Boolean).map(j => `${r.name} → ${j.host.name}`));
+    if (joins.length) console.log(`[DuongLo] ${joins.length} junction(s): ${joins.join(', ')}`);
+
+    const addBrush = (route, profile, floatStart, floatEnd) => {
         const geom = sweepProfile(route, profile);
-        // rails follow exactly the same rings as the tunnel they sit in
-        for (const rp of railSet) rails.push(sweepProfile(route, rp));
-
-        const startPt = pts[0];
-        const endPt = pts[pts.length - 1];
-        
-        // Dynamically assign open/close state based on intersection
-        const isStartF = isFloating(startPt, allPaths);
-        const isEndF = isFloating(endPt, allPaths);
-        
-        splitMaterials(geom, isStartF, isEndF, startPt, endPt);
-
+        splitMaterials(geom, floatStart, floatEnd, route[0], route[route.length - 1]);
         const brush = new Brush(geom, materials);
         brush.updateMatrixWorld();
         brushes.push(brush);
+    };
+
+    for (const r of routes) {
+        const L = r.cum[r.cum.length - 1];
+        const s0 = r.cut[0], s1 = L - r.cut[1];
+        const floatStart = r.join[0] ? false : isFloating(r.pts[0], allPaths);
+        const floatEnd = r.join[1] ? false : isFloating(r.pts[r.pts.length - 1], allPaths);
+        const trimmed = roundSharpBends(cutPoly(r.pts, r.cum, s0, s1), r.sec.shell.extent);
+        if (!r.join[0] && !r.join[1]) {
+            addBrush(trimmed, r.sec.shell, floatStart, floatEnd);          // no junction: as before
+        } else {
+            // a joining branch: one trench-free shell all the way to the junction point(s), and
+            // its trench as a separate volume that stops where the branch is cut back
+            addBrush(roundSharpBends(r.pts, r.sec.plain.extent), r.sec.plain, floatStart, floatEnd);
+            if (r.sec.trench) addBrush(trimmed, r.sec.trench.inPlace, false, false);
+        }
+        // rails follow exactly the same rings as the tunnel they sit in
+        for (const t of r.sec.tracks) rails.push(sweepProfile(trimmed, t.profile));
+
+        [0, 1].forEach(e => {
+            const j = r.join[e];
+            if (!j) return;
+
+            // where the trimmed branch stops, in the branch's own ring frame
+            const at = pointAt(r.pts, r.cum, e ? s1 : s0);
+            const n = sideAxis(at.t);
+            const host = j.host, Lh = host.cum[host.cum.length - 1];
+            const hostAt = s => { const a = pointAt(host.pts, host.cum, s); return { ...a, n: sideAxis(a.t) }; };
+            const h0 = hostAt(j.s);
+            const sgn = j.toJ.dot(h0.t) >= 0 ? 1 : -1;      // merge the way the branch is heading
+
+            // rails: each branch track curves into the nearest host track (a simplified turnout)
+            for (const t of r.sec.tracks) {
+                if (!host.sec.tracks.length) break;
+                const A = at.p.clone().addScaledVector(n, t.x);
+                const trackPt = (h, k) => h.p.clone().addScaledVector(h.n, k.x);
+                const ht = host.sec.tracks.reduce((b, k) => trackPt(h0, k).distanceTo(A) < trackPt(h0, b).distanceTo(A) ? k : b);
+                const hb = hostAt(THREE.MathUtils.clamp(j.s + sgn * Math.max(6, 1.5 * A.distanceTo(h0.p)), 0, Lh));
+                rails.push(sweepProfile(bezier(A, j.toJ, trackPt(hb, ht), hb.t.clone().multiplyScalar(sgn)), t.profile));
+            }
+            // Cống: a short drain from the end of the branch trench into the host trench
+            if (r.sec.trench && host.sec.trench) {
+                const A = at.p.clone().addScaledVector(n, r.sec.trench.x).addScaledVector(j.toJ, -0.2);
+                const hb = hostAt(THREE.MathUtils.clamp(j.s + sgn * Math.max(2, 1.2 * A.distanceTo(h0.p)), 0, Lh));
+                const dB = hb.t.clone().multiplyScalar(sgn);
+                const B = hb.p.clone().addScaledVector(hb.n, host.sec.trench.x).addScaledVector(dB, 0.2);
+                addBrush(bezier(A, j.toJ, B, dB), r.sec.trench.connector, false, false);
+            }
+        });
     }
 
     return { brushes, rails };
@@ -688,6 +825,10 @@ export function buildDuongLoMesh(rawDataSegments, meshGroup, wallHeight = 0) {
         // CSG output repeats each corner for every triangle; share them. The materials are unlit,
         // so normals and UVs are dropped first, and only positions decide what is shared.
         let geom = piece.geometry;
+        // the CSG result numbers its groups by its own material list (in the order it met them);
+        // map them back to our slots so caps / walls / floor / trench keep their materials
+        if (Array.isArray(piece.material) && piece.material !== materials)
+            geom.groups.forEach(g => { g.materialIndex = Math.max(0, materials.indexOf(piece.material[g.materialIndex])); });
         geom.deleteAttribute('normal');
         geom.deleteAttribute('uv');
         geom = mergeVertices(geom);

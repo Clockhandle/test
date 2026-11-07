@@ -340,7 +340,15 @@ export async function hybridMeshGroup(g, runMesh, opts = {}) {
     // No regions drawn → strip mode (works out the folds by itself). If strip mode can't read
     // the data (e.g. contours that don't end on the boundary), fall back to crossing capsules.
     let result, mode;
-    if (band) { mode = 'band'; result = await bandMode(band, ctx); }
+    if (opts.circleStitch) {
+        const circles = explicit.filter(r => !Number.isFinite(r.zMin) && r.poly && r.poly.length >= 3)
+            .map(r => { const P = densifyRing(closeless(r.poly).map(toL)); return polyArea(P) < 0 ? P.reverse() : P; });
+        if (!circles.length) { console.warn('[Hybrid] Circle Stitch: no circle in this group; using plain CGAL.'); return null; }
+        mode = 'circle';
+        result = await stripMode(ctx, circles);
+        if (result && result.unsupported) { console.warn(`[Hybrid] Circle Stitch not used: ${result.unsupported}`); return null; }
+    }
+    else if (band) { mode = 'band'; result = await bandMode(band, ctx); }
     else if (explicit.length) { mode = 'polygon'; result = await polygonMode(explicit, ctx); }
     else {
         mode = 'strip';
@@ -370,6 +378,7 @@ export async function hybridMeshGroup(g, runMesh, opts = {}) {
         return true;
     });
     const overhang = orientConsistent(merged);
+    if (mode === 'circle') fillHairlineHoles(merged);
     const topo = topology(merged);
 
     // Every seam segment must be shared by a stitch and a CGAL triangle.
@@ -552,7 +561,7 @@ const STRIP_END_SNAP = 3.0;     // contour ends this close to the boundary count
 const STRIP_LOOP_GAP = 5.0;     // a contour whose ends are this close is a closed loop
 const STRIP_WELD_TOL = 1e-3;    // float32 stitch output at ~1 km from the local origin is ~1e-4 off
 
-async function stripMode(ctx) {
+async function stripMode(ctx, circles = null) {
     const { B, C, runMesh, payloadBase, warnings, toW } = ctx;
     const N = B.length;
     const ringSegs = B.map((a, i) => [a, B[(i + 1) % N]]);
@@ -621,7 +630,7 @@ async function stripMode(ctx) {
         faces.push({ items, ring, folds: ringSelfCrossings(ring) });
     }
     const folded = faces.filter(f => f.folds > 0);
-    if (!folded.length) return null;   // nothing folded: plain CGAL is fine
+    if (!folded.length && !circles) return null;   // nothing folded: plain CGAL is fine
 
     // 3. Stitch the folded strips: the contour on a level of its own vs the rest of the outline.
     const sv = [], st = [];
@@ -649,17 +658,41 @@ async function stripMode(ctx) {
         g.dispose();
     }
     if (skipped) warnings.push(`${skipped} folded strip(s) have no contour on a level of their own and were left to CGAL.`);
-    const patch = weld(sv, st, STRIP_WELD_TOL);
-    orientConsistent(patch);
 
     // 4. CGAL on every other strip, each as its own boundary. Slope filter off: a steep strip
     //    is still part of the surface, and dropping it would leave a hole between strips.
     const flat = faces.filter(f => f.folds === 0);
+    // Circle Stitch: cut the unfolded strips at the circle; inside is stitched, outside stays CGAL.
+    let cgalRings = flat.map(f => f.ring);
+    const circleSeams = [], circleStats = { circleStitched: 0, circleCgal: 0 };
+    if (circles) {
+        for (const circle of circles) {
+            const next = [];
+            for (const ring of cgalRings) {
+                const { ins, outs, seams: rimArcs } = splitRingByCircle(ring, circle, warnings);
+                next.push(...outs);
+                ins.forEach((piece, i) => {
+                    const g = stitchPiece(piece);
+                    if (!g) { circleStats.circleCgal++; next.push(piece); return; }
+                    const base = sv.length;
+                    sv.push(...g.verts); st.push(...g.tris.map(t => t.map(k => k + base)));
+                    circleStats.circleStitched++;
+                    circleSeams.push(...rimArcs[i].map(pts => ({ closed: false, pts })));
+                });
+            }
+            cgalRings = next;
+        }
+        if (!circleStats.circleStitched && !circleStats.circleCgal) warnings.push('The circle does not cut any strip.');
+        if (circleStats.circleCgal) warnings.push(`${circleStats.circleCgal} piece(s) inside the circle could not be stitched cleanly and went to CGAL.`);
+    }
+    const patch = weld(sv, st, STRIP_WELD_TOL);
+    orientConsistent(patch);
+
     if (loops.length && folded.some(f => f.folds && loops.some(l => pointInPolygon(l[0], f.ring))))
         warnings.push('A closed contour loop lies inside a stitched strip; the stitch ignores it.');
     const cgal = { verts: [], tris: [], orphans: 0, droppedSlope: 0 };
-    if (flat.length) {
-        const data = await runMesh({ ...payloadBase, slope: 0, polylines: loops.map(l => l.map(toW)), boundaries: flat.map(f => f.ring.map(toW)) });
+    if (cgalRings.length) {
+        const data = await runMesh({ ...payloadBase, slope: 0, polylines: loops.map(l => l.map(toW)), boundaries: cgalRings.map(r => r.map(toW)) });
         appendCgal(cgal, data, ctx);
         // The subdivided contours have runs of collinear points; mesh_gen's weld grid nudges
         // them off the line and the CDT can keep a hair-thin triangle along a contour, which
@@ -676,12 +709,168 @@ async function stripMode(ctx) {
     // Seams: contours with a stitched strip on one side and a CGAL strip on the other.
     const sides = chords.map(() => new Set());
     faces.forEach(f => f.items.forEach(it => { if (it.type === 'c') sides[it.ci].add(f.folds > 0 ? 's' : 'c'); }));
-    const seams = chords.filter((_, i) => sides[i].size === 2).map(c => ({ closed: false, pts: c.p }));
+    const seams = [...chords.filter((_, i) => sides[i].size === 2).map(c => ({ closed: false, pts: c.p })), ...circleSeams];
     const regions = faces.filter(f => f.folds > 0).map(f => ({ kind: 'strip', poly: f.ring }));
     return {
         patch, cgal, seams, regions, stitchCoverage: 1, weldTol: STRIP_WELD_TOL,
-        stats: { strips: faces.length, stitchedStrips: regions.length, cgalStrips: flat.length, closedLoops: loops.length, leftOut: leftOut.length },
+        stats: { strips: faces.length, stitchedStrips: regions.length, cgalStrips: flat.length, closedLoops: loops.length, leftOut: leftOut.length, ...(circles ? circleStats : {}) },
     };
+}
+
+// Cut a simple ring at a circle. Returns the pieces inside and outside it (rim Z is interpolated
+// between the two crossings, so both sides of a cut get identical rim points) and, per inside
+// piece, the rim arcs it was cut along. Rings it can't cut cleanly stay whole and outside.
+function splitRingByCircle(ring0, circle, warnings) {
+    const ring = polyArea(ring0) < 0 ? [...ring0].reverse() : ring0;
+    const whole = { ins: [], outs: [ring0], seams: [] };
+    const M = circle.length, pts = [], X = [];
+    ring.forEach((P, i) => {
+        const Q = ring[(i + 1) % ring.length], d = [Q[0] - P[0], Q[1] - P[1]], hits = [];
+        pts.push(P);
+        for (let k = 0; k < M; k++) {
+            const a = circle[k], b = circle[(k + 1) % M], e = [b[0] - a[0], b[1] - a[1]], den = cross2(d[0], d[1], e[0], e[1]);
+            if (Math.abs(den) < 1e-12) continue;
+            const ap = [a[0] - P[0], a[1] - P[1]], t = cross2(ap[0], ap[1], e[0], e[1]) / den, u = cross2(ap[0], ap[1], d[0], d[1]) / den;
+            if (t >= 0 && t < 1 && u >= 0 && u < 1) hits.push({ t, par: k + u });
+        }
+        hits.sort((a, b) => a.t - b.t).forEach(h => {
+            X.push({ at: pts.length, par: h.par });
+            pts.push([P[0] + h.t * d[0], P[1] + h.t * d[1], P[2] + h.t * (Q[2] - P[2])]);
+        });
+    });
+    if (!X.length) {
+        if (pointInPolygon(ring[0], circle)) return { ins: [ring0], outs: [], seams: [[]] };
+        return whole;
+    }
+    if (X.length % 2) { warnings.push('A strip touches the circle without crossing it cleanly; left to CGAL.'); return whole; }
+
+    // Runs of the ring between crossings, and the crossings in order around the circle.
+    const n = pts.length, slice = (a, b) => { const r = [pts[a]]; for (let i = a; i !== b;) { i = (i + 1) % n; r.push(pts[i]); } return r; };
+    X.forEach((x, j) => {
+        const run = slice(x.at, X[(j + 1) % X.length].at);
+        x.run = run;
+        x.inside = pointInPolygon([(run[0][0] + run[1][0]) / 2, (run[0][1] + run[1][1]) / 2], circle);
+    });
+    const byPar = [...X].sort((a, b) => a.par - b.par);
+    const endOf = x => X[(X.indexOf(x) + 1) % X.length];
+    // Rim points strictly between two crossings going CCW, Z blended along the arc.
+    const arc = (a, b) => {
+        const za = pts[a.at][2], zb = pts[b.at][2], mid = [];
+        const steps = ((Math.floor(b.par) - Math.floor(a.par)) % M + M) % M || (b.par <= a.par ? M : 0);
+        for (let s = 1; s <= steps; s++) { const c = circle[(Math.floor(a.par) + s) % M]; mid.push([c[0], c[1]]); }
+        const line = [pts[a.at], ...mid, pts[b.at]];
+        const len = line.slice(1).map((p, i) => Math.hypot(p[0] - line[i][0], p[1] - line[i][1]));
+        const total = len.reduce((s, v) => s + v, 0);
+        let acc = 0;
+        return mid.map((p, i) => { acc += len[i]; return [p[0], p[1], za + (zb - za) * acc / total]; });
+    };
+    const trace = inside => {
+        const out = [], arcs = [], seen = new Set();
+        for (const s of X) {
+            if (s.inside !== inside || seen.has(s)) continue;
+            const poly = [], rim = [];
+            let cur = s, ok = true;
+            do {
+                seen.add(cur);
+                poly.push(...cur.run.slice(0, -1));
+                const e = endOf(cur), k = byPar.indexOf(e);
+                // Inside: on along the rim CCW. Outside: back along it CW, so the disk stays out.
+                const to = byPar[inside ? (k + 1) % byPar.length : (k - 1 + byPar.length) % byPar.length];
+                const between = inside ? arc(e, to) : arc(to, e).reverse();
+                poly.push(pts[e.at], ...between);
+                rim.push([pts[e.at], ...between, pts[to.at]]);
+                cur = to;
+                if (cur.inside !== inside || (seen.has(cur) && cur !== s)) { ok = false; break; }
+            } while (cur !== s);
+            if (!ok) return null;
+            out.push(dedupe(poly)); arcs.push(rim);
+        }
+        return { out, arcs };
+    };
+    const I = trace(true), O = trace(false);
+    if (!I || !O) { warnings.push('A strip crosses the circle in a way that could not be traced; left to CGAL.'); return whole; }
+    return { ins: I.out, outs: O.out, seams: I.arcs };
+}
+
+// The manual strategy for one piece inside a circle: uniformStitch between the longest contour
+// run in its outline and the rest of the outline. Returns null (the piece goes to CGAL) unless
+// the stitch stays inside the outline and covers it.
+function stitchPiece(ring) {
+    const R = subdivideClosed(ring), n = R.length;
+    let best = null;
+    for (let i = 0; i < n; i++) {
+        if (R[i][2] === R[(i - 1 + n) % n][2]) continue; // start of a constant-Z run
+        let j = i;
+        while ((j + 1) % n !== i && R[(j + 1) % n][2] === R[i][2]) j = (j + 1) % n;
+        const len = ((j - i) % n + n) % n;
+        if (len >= 1 && (!best || len > best.len)) best = { i, j, len };
+    }
+    if (best && best.len < n - 1) return zipOutline(R, best.i, best.j);
+    // Flat piece (one Z all round): no contour run to start from, so try splitting the outline at
+    // pairs of points, widest first, and keep the first stitch that passes.
+    const pairs = [];
+    for (let i = 0; i < n; i++) for (let j = i + 2; j < n; j++) {
+        if (i === 0 && j === n - 1) continue;
+        pairs.push([i, j, Math.hypot(R[i][0] - R[j][0], R[i][1] - R[j][1])]);
+    }
+    pairs.sort((a, b) => b[2] - a[2]);
+    for (const [i, j] of pairs.slice(0, FLAT_SPLIT_TRIES)) {
+        const g = zipOutline(R, i, j);
+        if (g) return g;
+    }
+    return null;
+}
+
+// uniformStitch one arc of the outline (a → b) to the other, or null if it fails the check.
+function zipOutline(R, a0, b0) {
+    const n = R.length;
+    const take = (a, b) => { const r = [R[a]]; for (let k = a; k !== b;) { k = (k + 1) % n; r.push(R[k]); } return r; };
+    const g = uniformStitch(take(a0, b0).map(v => new THREE.Vector3(...v)),
+                            take(b0, a0).reverse().map(v => new THREE.Vector3(...v)), MAX_EDGE);
+    if (!g) return null;
+    const pos = g.attributes.position.array, idx = g.index.array, verts = [], tris = [];
+    for (let q = 0; q < pos.length; q += 3) verts.push([pos[q], pos[q + 1], pos[q + 2]]);
+    for (let q = 0; q < idx.length; q += 3) tris.push([idx[q], idx[q + 1], idx[q + 2]]);
+    g.dispose();
+    let area = 0, outside = 0;
+    for (const t of tris) {
+        const [a, b, c] = t.map(i => verts[i]);
+        area += Math.abs(signedArea(a, b, c));
+        if (!pointInPolygon([(a[0] + b[0] + c[0]) / 3, (a[1] + b[1] + c[1]) / 3], R)) outside++;
+    }
+    const want = Math.abs(polyArea(R));
+    if (!tris.length || outside / tris.length > 0.01 || Math.abs(area - want) / want > 0.03) return null;
+    return { verts, tris };
+}
+
+// uniformStitch drops near-flat triangles, which leaves zero-width tears along a seam. Close open
+// loops with next to no area in plan; real gaps are left alone so they still show up as open loops.
+const HAIRLINE_AREA = 0.5;
+const FLAT_SPLIT_TRIES = 200;
+function fillHairlineHoles(m) {
+    for (const loop of topology(m).loops) {
+        if (loop.length < 3 || Math.abs(polyArea(loop.map(i => m.verts[i]))) > HAIRLINE_AREA) continue;
+        for (let i = 1; i + 1 < loop.length; i++) m.tris.push([loop[0], loop[i + 1], loop[i]]);
+    }
+}
+
+// Add points along long region edges. The stitch side would subdivide them anyway and the CGAL
+// side wouldn't, so both must start from the same rim or the seam won't line up. Stays under
+// MAX_EDGE to leave room for the Z blended onto the rim, which adds length.
+const RIM_EDGE = 15.0;
+function densifyRing(ring) {
+    const out = [];
+    ring.forEach((p, i) => {
+        const q = ring[(i + 1) % ring.length], steps = Math.max(1, Math.ceil(Math.hypot(q[0] - p[0], q[1] - p[1]) / RIM_EDGE));
+        for (let s = 0; s < steps; s++) out.push([p[0] + s / steps * (q[0] - p[0]), p[1] + s / steps * (q[1] - p[1]), p[2]]);
+    });
+    return out;
+}
+
+function subdivideClosed(ring) {
+    const r = subdivide([...ring, ring[0]]);
+    r.pop();
+    return r;
 }
 
 // Number of proper crossings between non-adjacent edges of a closed ring, in XY.

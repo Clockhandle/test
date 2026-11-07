@@ -36,7 +36,7 @@ export async function buildCgalMesh(rawDataSegments, meshGroup, opts = {}) {
         }
         const g = groups.get(key);
         const poly = seg.map(v => [v.x, v.y, v.z]);
-        if (seg.isStitchRegion)   g.stitchRegions.push({ poly, zMin: seg.stitchZMin, zMax: seg.stitchZMax });
+        if (seg.isStitchRegion || (opts.circleStitch && seg.isCircle)) g.stitchRegions.push({ poly, zMin: seg.stitchZMin, zMax: seg.stitchZMax });
         else if (seg.isBoundary)  g.boundaries.push(poly);
         else if (seg.isHole)      g.holes.push(poly);
         else if (seg.isBreakLine) g.breaklines.push(poly);
@@ -181,7 +181,7 @@ export async function buildCgalMesh(rawDataSegments, meshGroup, opts = {}) {
             const tag = { viaName: g.viaName, featureType: g.featureType, blockName: g.blockName };
 
             if (opts.hybrid && groupAction === 'mesh') {
-                const hybrid = await hybridMeshGroup(g, requestMesh, { slope: payload.slope });
+                const hybrid = await hybridMeshGroup(g, requestMesh, { slope: payload.slope, circleStitch: opts.circleStitch });
                 if (hybrid) return { data: hybrid, ...tag };
             }
             return { data: await requestMesh(payload), ...tag };

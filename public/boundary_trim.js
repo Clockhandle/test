@@ -86,7 +86,9 @@ export function trimToBoundaries(segments) {
     let removedVerts = 0, droppedLines = 0, trimmedLines = 0;
     for (const seg of segments) {
         const G = rings.get(groupKey(seg));
-        if (!G || seg.length === 0 || seg.isBoundary || seg.isHole || seg.isStitchRegion || seg.isDuongLo) {
+        // Region outlines (stitch regions, Circle Stitch circles) may cross the boundary on purpose;
+        // trimming them would leave open arcs that are then read as regions closed by a chord.
+        if (!G || seg.length === 0 || seg.isBoundary || seg.isHole || seg.isStitchRegion || seg.isCircle || seg.isDuongLo) {
             out.push(seg);
             continue;
         }
