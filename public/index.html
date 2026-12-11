@@ -21,7 +21,7 @@
   </script>
 
   <!-- Load your main module script -->
-  <script type="module" src="main.js?v=2"></script>
+  <script type="module" src="main.js?v=5"></script>
 </head>
 <body>
   <div class="ui-overlay">
@@ -52,6 +52,19 @@
       <input id="slice-step" type="number" step="1" min="0.1" value="5" placeholder="step (m)" style="margin-left:4px; width:72px;" />
       <button id="slice-btn" style="margin-left:4px; background:#2980b9; color:white;">Slice</button>
       <button id="export-dxf-btn" disabled style="margin-left:4px; background:#27ae60; color:white; opacity:0.5;">Export DXF</button>
+      <button id="export-cad-btn" disabled title="Save the slice polylines (3D, map coordinates) for the AutoCAD plugin's MTSLICE command" style="margin-left:4px; background:#16a085; color:white; opacity:0.5;">Xuất CAD</button>
+      <button id="send-cad-btn" disabled title="Send the slice to the server; the AutoCAD plugin (listening) draws it into the open map" style="margin-left:4px; background:#8e44ad; color:white; opacity:0.5;">Gửi sang CAD</button>
+      <span style="margin-left: 10px; border-left: 1px solid #555; padding-left: 10px;" title="Cut the visible surface meshes into equal chunks between the lowest and highest point of the mesh group (CGAL clip)">
+        Chia khối:
+        <select id="chunk-axis" style="background:#1a1a2e; color:white; border:1px solid #555; padding:3px;">
+          <option value="x">Trục X</option>
+          <option value="y">Trục Y</option>
+          <option value="z" selected>Trục Z</option>
+        </select>
+        <input id="chunk-count" type="number" min="2" max="200" step="1" value="4" title="Number of chunks" style="margin-left:4px; width:56px;" />
+        <button id="chunk-btn" style="margin-left:4px; background:#d35400; color:white;">Thực hiện</button>
+      </span>
+      <span id="cad-status" title="Whether the MineTerra AutoCAD plugin is loaded and listening to this server" style="margin-left:6px; font-size:12px; color:#888;">○ CAD: …</span>
     </span>
     <span style="margin-left: 14px; border-left: 1px solid #555; padding-left: 14px;">
       <button id="toggle-vach-btn" style="background: #17a2b8; color: white;">Vách: On</button>
@@ -59,7 +72,7 @@
       <button id="build-lo-btn" style="margin-left: 10px; background: #2d6a4f; color: white;">Build Lò</button>
       <input id="lo-wall-height" type="number" min="0" step="0.5" value="0" placeholder="Wall H (m)" title="Side wall height in metres" style="margin-left:4px; width:90px;"/>
       <button id="lo-seethrough-btn" title="Make tunnel walls translucent to see rails and the drain trench inside" style="margin-left: 6px; background: #444; color: white;">See-through: Off</button>
-      <button id="lo-junctions-btn" title="Prototype: trim branches at junctions and join their rails and Cống into the host tunnel" style="margin-left: 6px; background: #444; color: white;">Junctions: On</button>
+      <button id="lo-junctions-btn" title="Prototype: trim branches at junctions and join their Cống into the host tunnel (rails end at the junction)" style="margin-left: 6px; background: #444; color: white;">Junctions: On</button>
     </span>
   </div>
   <canvas id="three-canvas"></canvas>

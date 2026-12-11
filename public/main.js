@@ -10,9 +10,10 @@ import { buildCgalMesh } from './cgal_mesher.js';
 import { buildViaSolid, computeViaSolidVolumes } from './via_solid.js';
 import { setupTypeToggles } from './type_toggles.js';
 import { setupClipTest } from './clip_test.js';
-import { buildSlice, renderSlices, exportDxf, AXIS_MAP } from './slicer_ui.js';
+import { buildSlice, renderSlices, exportDxf, exportCadJson, sendSliceToCad, AXIS_MAP } from './slicer_ui.js';
 import { buildDuongLoMesh, setDuongLoSeeThrough, setDuongLoJunctions } from './duong_lo_mesher.js';
 import { trimToBoundaries } from './boundary_trim.js';
+import { setupChunkSplitter } from './chunk_splitter.js';
 
 let geometry, camera, line, scene, meshGroup
 const rawDataSegments = []; // Keep a reference to the untouched original lines
@@ -130,9 +131,11 @@ function initThreeJS() {
     });
   }
   // ----- SLICE BUTTON -----
-  let lastSliceData = null;
+  let lastSliceData = null, lastSliceAxisKey = 'z+';
   const sliceBtn      = document.getElementById('slice-btn');
   const exportDxfBtn  = document.getElementById('export-dxf-btn');
+  const exportCadBtn  = document.getElementById('export-cad-btn');
+  const sendCadBtn    = document.getElementById('send-cad-btn');
   if (sliceBtn) {
     sliceBtn.addEventListener('click', async () => {
       const axisKey = document.getElementById('slice-axis')?.value || 'z+';
@@ -141,12 +144,14 @@ function initThreeJS() {
       sliceBtn.disabled  = true;
       sliceBtn.innerText = 'Slicing…';
       try {
-        lastSliceData = await buildSlice(rawDataSegments, { axis, step });
+        lastSliceData = await buildSlice(meshGroup, { axis, step });   // slices the surfaces on screen
         if (lastSliceData) {
+          lastSliceAxisKey = axisKey;
           renderSlices(lastSliceData, meshGroup);
-          if (exportDxfBtn) {
-            exportDxfBtn.disabled        = false;
-            exportDxfBtn.style.opacity   = '1';
+          for (const btn of [exportDxfBtn, exportCadBtn, sendCadBtn]) {
+            if (!btn) continue;
+            btn.disabled      = false;
+            btn.style.opacity = '1';
           }
         }
       } catch (e) {
@@ -165,6 +170,69 @@ function initThreeJS() {
       exportDxf(lastSliceData, { axis, filename: `contours_${axisKey}.dxf` });
     });
   }
+  if (exportCadBtn) {
+    // Uses the axis the slice was actually made with, not whatever the dropdown shows now.
+    exportCadBtn.addEventListener('click', () => {
+      if (!lastSliceData) return;
+      exportCadJson(lastSliceData, { axisKey: lastSliceAxisKey });
+    });
+  }
+  // CAD connection light: the server knows the plugin is listening because it polls every
+  // 2 s. Without this, forgetting NETLOAD looked exactly like a send that silently failed.
+  const cadStatusEl = document.getElementById('cad-status');
+  const fetchCadStatus = async () => {
+    try { return await (await fetch('/api/slice/status')).json(); } catch { return null; }
+  };
+  const showCadStatus = s => {
+    if (!cadStatusEl) return;
+    const on = !!s?.cad?.connected;
+    cadStatusEl.innerText = on ? '● CAD: đã kết nối' : '○ CAD: chưa kết nối';
+    cadStatusEl.style.color = on ? '#2ecc71' : '#e67e22';
+    cadStatusEl.title = on
+      ? 'The MineTerra AutoCAD plugin is listening; slices you send are drawn into the open drawing.'
+      : 'AutoCAD is not listening: open AutoCAD and load the plugin (NETLOAD, or it autoloads after the first load), and check MTLISTEN is on. A slice sent now is still drawn when it connects (within 10 minutes).';
+  };
+  const refreshCadStatus = async () => showCadStatus(await fetchCadStatus());
+  refreshCadStatus();
+  setInterval(refreshCadStatus, 3000);
+
+  if (sendCadBtn) {
+    const label = sendCadBtn.innerText;
+    let resetTimer = null;
+    sendCadBtn.addEventListener('click', async () => {
+      if (!lastSliceData) return;
+      clearTimeout(resetTimer);
+      sendCadBtn.disabled = true;
+      sendCadBtn.innerText = 'Đang gửi…';
+      try {
+        const r = await sendSliceToCad(lastSliceData, { axisKey: lastSliceAxisKey });
+        showCadStatus({ cad: r.cad });
+        if (!r.cad?.connected) {
+          sendCadBtn.innerText = `Đã gửi (${r.polylines}) — CAD chưa nhận`;
+          alert('Đã gửi lát cắt lên server, nhưng AutoCAD chưa kết nối.\n\n'
+              + '• Mở AutoCAD và tải plugin MineTerra (lệnh NETLOAD).\n'
+              + '• Nếu đã tải: kiểm tra lệnh MTLISTEN đang bật.\n\n'
+              + 'Lát cắt này vẫn sẽ tự được vẽ khi AutoCAD kết nối trong vòng 10 phút.');
+        } else {
+          // Wait (up to ~15 s) for the plugin to report it actually drew this slice.
+          sendCadBtn.innerText = `Đã gửi (${r.polylines}) — chờ CAD vẽ…`;
+          let drawn = false;
+          for (let i = 0; i < 15 && !drawn; i++) {
+            await new Promise(ok => setTimeout(ok, 1000));
+            const s = await fetchCadStatus();
+            drawn = s && s.drawnId >= r.id;
+          }
+          sendCadBtn.innerText = drawn ? `CAD đã vẽ ✓ (${r.polylines})` : 'CAD chưa vẽ — xem dòng lệnh AutoCAD';
+        }
+      } catch (e) {
+        alert('Gửi sang CAD thất bại: ' + e.message);
+        sendCadBtn.innerText = label;
+      } finally {
+        sendCadBtn.disabled = false;
+        resetTimer = setTimeout(() => { sendCadBtn.innerText = label; }, 6000);
+      }
+    });
+  }
   // -------------------------------
 
 // Material
@@ -178,6 +246,7 @@ function initThreeJS() {
 
   // Initialize the boundary drawer module
   setupClipTest(rawDataSegments, renderer, meshGroup);
+  setupChunkSplitter(() => meshGroup);   // "Chia khối": cut visible surfaces into N chunks along X/Y/Z
 
   // Toggle visibility of all imported contour lines.
   const toggleLinesBtn = document.getElementById('toggle-lines-btn');

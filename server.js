@@ -2,6 +2,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createMeshHandler } from './mesh_endpoint.js';
+import { createSliceRouter } from './slice_endpoint.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -45,6 +46,9 @@ app.get('/api/health', (req, res) => {
 
 // CGAL mesh generation endpoint. Browser POSTs polylines, gets back vertices+triangles.
 app.post('/api/mesh', createMeshHandler(__dirname));
+
+// Slice inbox: web viewer posts slices, the AutoCAD plugin polls and draws them.
+app.use('/api/slice', createSliceRouter(__dirname));
 
 app.listen(port, () => {
   console.log(`Vanilla JS Server up at http://localhost:${port}`);

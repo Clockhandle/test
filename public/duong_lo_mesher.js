@@ -511,8 +511,8 @@ function reportZSpikes(seg, route, offset) {
 // ── Junctions (prototype) ───────────────────────────────────────────────────
 // A route end that lands inside another route of the same đường lò is a junction: the joining
 // branch is cut back by a clearance so its rails and Cống stop at the host's wall, its shell
-// carries on to the junction point without the trench, and connector pieces join the branch's
-// tracks and trench into the host's (a simplified turnout and a drain inlet).
+// carries on to the junction point without the trench, and a connector piece joins the branch's
+// trench into the host's (a drain inlet). Rails are not joined: they end at the cut-back.
 let junctionsEnabled = true;
 export function setDuongLoJunctions(on) { junctionsEnabled = on; }
 
@@ -654,7 +654,8 @@ function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset,
         const s0 = r.cut[0], s1 = L - r.cut[1];
         const floatStart = r.join[0] ? false : isFloating(r.pts[0], allPaths);
         const floatEnd = r.join[1] ? false : isFloating(r.pts[r.pts.length - 1], allPaths);
-        const trimmed = roundSharpBends(cutPoly(r.pts, r.cum, s0, s1), r.sec.shell.extent);
+        const straight = cutPoly(r.pts, r.cum, s0, s1);
+        const trimmed = roundSharpBends(straight, r.sec.shell.extent);
         if (!r.join[0] && !r.join[1]) {
             addBrush(trimmed, r.sec.shell, floatStart, floatEnd);          // no junction: as before
         } else {
@@ -663,8 +664,9 @@ function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset,
             addBrush(roundSharpBends(r.pts, r.sec.plain.extent), r.sec.plain, floatStart, floatEnd);
             if (r.sec.trench) addBrush(trimmed, r.sec.trench.inPlace, false, false);
         }
-        // rails follow exactly the same rings as the tunnel they sit in
-        for (const t of r.sec.tracks) rails.push(sweepProfile(trimmed, t.profile));
+        // rails are never curved: they follow the route's own straight legs (mitred at each
+        // vertex), not the rounded bends the shell uses, and stop where the route is cut back
+        for (const t of r.sec.tracks) rails.push(sweepProfile(straight, t.profile));
 
         [0, 1].forEach(e => {
             const j = r.join[e];
@@ -678,15 +680,7 @@ function generateLoai2Geometries(nenSegs, tietDienSegs, materials, globalOffset,
             const h0 = hostAt(j.s);
             const sgn = j.toJ.dot(h0.t) >= 0 ? 1 : -1;      // merge the way the branch is heading
 
-            // rails: each branch track curves into the nearest host track (a simplified turnout)
-            for (const t of r.sec.tracks) {
-                if (!host.sec.tracks.length) break;
-                const A = at.p.clone().addScaledVector(n, t.x);
-                const trackPt = (h, k) => h.p.clone().addScaledVector(h.n, k.x);
-                const ht = host.sec.tracks.reduce((b, k) => trackPt(h0, k).distanceTo(A) < trackPt(h0, b).distanceTo(A) ? k : b);
-                const hb = hostAt(THREE.MathUtils.clamp(j.s + sgn * Math.max(6, 1.5 * A.distanceTo(h0.p)), 0, Lh));
-                rails.push(sweepProfile(bezier(A, j.toJ, trackPt(hb, ht), hb.t.clone().multiplyScalar(sgn)), t.profile));
-            }
+            // (rails get no connector: a branch's tracks simply end where the branch is cut back)
             // Cống: a short drain from the end of the branch trench into the host trench
             if (r.sec.trench && host.sec.trench) {
                 const A = at.p.clone().addScaledVector(n, r.sec.trench.x).addScaledVector(j.toJ, -0.2);

@@ -17,63 +17,74 @@ export const AXIS_MAP = {
 };
 
 // ── buildSlice ────────────────────────────────────────────────────────────────
-// Sends the full CDT input plus slice_axis / slice_step to /api/mesh and
-// returns the parsed JSON response ({ ok, action_mode:'slice', slices:[...] }).
-export async function buildSlice(rawDataSegments, opts = {}) {
+// Slices the surface meshes that are on screen (CGAL / Hybrid / Circle Stitch results, after
+// any edits; hidden Vách / Trụ are skipped) with parallel planes n·p = level, levels at whole
+// multiples of `step`. It used to re-mesh every loaded line in one mesh_gen request, which
+// handed contours to the wrong surface when Vách and Trụ overlap and so cut a surface that
+// was never shown.
+// Returns { ok, axis, step, num_slices, slices: [{ level, num_polylines, polylines }] }.
+export async function buildSlice(meshGroup, opts = {}) {
     const { axis = [0, 0, 1], step = 5.0 } = opts;
+    const len = Math.hypot(...axis);
+    if (!(step > 0) || !(len > 0)) { alert('Slice needs a step above 0 and an axis.'); return null; }
+    const n = axis.map(c => c / len);
 
-    if (!rawDataSegments || rawDataSegments.length === 0) {
-        alert('No contour data loaded. Upload a JSON first.');
-        return null;
+    const meshes = [];
+    meshGroup?.getObjectByName('CGAL_Meshes')?.traverse(o => {
+        if (!o.isMesh || !o.userData.rawVertices) return;
+        for (let p = o; p; p = p.parent) if (!p.visible) return;
+        meshes.push({ V: o.userData.rawVertices, T: o.userData.rawTriangles });
+    });
+    if (!meshes.length) { alert('Nothing to slice: build a surface first (CGAL Mesh, Hybrid Mesh or Circle Stitch).'); return null; }
+
+    let dmin = Infinity, dmax = -Infinity;
+    for (const m of meshes) for (const v of m.V) { const d = n[0] * v[0] + n[1] * v[1] + n[2] * v[2]; if (d < dmin) dmin = d; if (d > dmax) dmax = d; }
+
+    const slices = [];
+    for (let k = Math.ceil(dmin / step - 1e-9); k * step <= dmax + 1e-9; k++) {
+        const level = k * step;
+        const polylines = meshes.flatMap(m => sliceMesh(m, n, level));
+        if (polylines.length) slices.push({ level, num_polylines: polylines.length, polylines });
     }
+    console.log(`[slicer] ${slices.length} slice level(s), axis=(${n.map(c => c.toFixed(3))}), step=${step}, ${meshes.length} surface(s)`);
+    return { ok: true, action_mode: 'slice', axis: n, step, num_slices: slices.length, slices };
+}
 
-    // Flatten all segments into CDT payload arrays (no per-group splitting needed
-    // for slicing — we want to slice the combined terrain).
-    const polylines = [], boundaries = [], holes = [], breaklines = [], scatter = [];
-    for (const seg of rawDataSegments) {
-        if (!seg || seg.length === 0 || seg.isStitchRegion) continue;
-        const poly = seg.map(v => [v.x, v.y, v.z]);
-        if (seg.isBoundary)       boundaries.push(poly);
-        else if (seg.isHole)      holes.push(poly);
-        else if (seg.isBreakLine) breaklines.push(poly);
-        else if (seg.isBemat) {
-            if (poly.length === 1) scatter.push(poly[0]);
-            else                   polylines.push(poly);
-        } else polylines.push(poly);
+// One plane through one triangle mesh → polylines. A vertex exactly on the plane counts as
+// below it, so a plane at a contour's level gives back that contour; crossing points are named
+// by the mesh edge (or vertex) they lie on, so neighbouring triangles join up exactly.
+function sliceMesh({ V, T }, n, level) {
+    const d = V.map(v => n[0] * v[0] + n[1] * v[1] + n[2] * v[2] - level);
+    const pts = new Map(), adj = new Map();
+    const point = (i, j) => {                       // crossing on edge i–j (d[i] <= 0 < d[j])
+        if (d[i] === 0) { const k = 'v' + i; if (!pts.has(k)) pts.set(k, V[i]); return k; }
+        const k = i < j ? `${i}_${j}` : `${j}_${i}`;
+        if (!pts.has(k)) { const s = d[i] / (d[i] - d[j]); pts.set(k, V[i].map((c, a) => c + s * (V[j][a] - c))); }
+        return k;
+    };
+    const link = (a, b) => { (adj.get(a) || adj.set(a, []).get(a)).push(b); (adj.get(b) || adj.set(b, []).get(b)).push(a); };
+    for (const t of T) {
+        const ends = [];
+        for (let e = 0; e < 3; e++) {
+            const i = t[e], j = t[(e + 1) % 3];
+            if ((d[i] > 0) !== (d[j] > 0)) ends.push(d[i] > 0 ? point(j, i) : point(i, j));
+        }
+        if (ends.length === 2 && ends[0] !== ends[1]) link(ends[0], ends[1]);
     }
-
-    if (boundaries.length === 0) {
-        alert('No boundary segments found in the dataset. Draw boundaries or ensure the JSON contains boundary lines.');
-        return null;
-    }
-
-    let data;
-    try {
-        const resp = await fetch('/api/mesh', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                action: 'slice',
-                slice_axis: axis,
-                slice_step: step,
-                polylines,
-                boundaries,
-                holes,
-                breaklines,
-                scatter,
-            }),
-        });
-        data = await resp.json();
-        if (!resp.ok || !data.ok) throw new Error(data.error || resp.statusText);
-    } catch (e) {
-        console.error('[slicer] request failed:', e);
-        alert('Slice failed: ' + e.message);
-        return null;
-    }
-
-    const n = data.num_slices ?? 0;
-    console.log(`[slicer] ${n} slice level(s), axis=(${axis}), step=${step}`);
-    return data;
+    // Walk the segment graph into polylines: open chains from their ends first, then loops.
+    const used = new Set(), segKey = (a, b) => a < b ? a + '|' + b : b + '|' + a, out = [];
+    const walk = start => {
+        const line = [start];
+        for (let cur = start; ;) {
+            const next = (adj.get(cur) || []).find(x => !used.has(segKey(cur, x)));
+            if (next === undefined) break;
+            used.add(segKey(cur, next)); line.push(next); cur = next;
+        }
+        if (line.length > 1) out.push(line.map(k => pts.get(k)));
+    };
+    for (const [k, nb] of adj) if (nb.length === 1) walk(k);
+    for (const [k, nb] of adj) if (nb.some(x => !used.has(segKey(k, x)))) walk(k);
+    return out;
 }
 
 // ── renderSlices ──────────────────────────────────────────────────────────────
@@ -120,6 +131,73 @@ export function renderSlices(sliceData, meshGroup) {
 
     console.log(`[slicer] rendered ${idx} polyline(s) in scene`);
     return grp;
+}
+
+// ── exportCadJson ─────────────────────────────────────────────────────────────
+// Saves the slice polylines as a .json file for the MineTerra AutoCAD plugin's MTSLICE
+// command ("Nhập lát cắt" in the Quản lý dữ liệu panel), which draws them as 3D polylines
+// straight into the open map drawing. Unlike exportDxf below, the points are NOT projected
+// to 2D: they stay in the surveyed world coordinates the contours came from (the vertices
+// on rawVertices are untouched input coordinates; meshGroup's centring offset is only a
+// scene transform), so they land exactly on the map — for X and Y slices as well as Z.
+export function exportCadJson(sliceData, opts = {}) {
+    const { axisKey = 'z+', filename = `slice_${axisKey}.json` } = opts;
+    const out = buildCadSlicePayload(sliceData, axisKey);
+    if (!out) { alert('No slice data to export.'); return; }
+    const nPolys = out.Slices.reduce((n, s) => n + s.Polylines.length, 0);
+
+    const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    a.href     = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+
+    console.log(`[slicer] CAD JSON exported: ${filename} — ${out.Slices.length} levels, ${nPolys} polylines`);
+}
+
+// ── sendSliceToCad ────────────────────────────────────────────────────────────
+// Posts the same payload to this server's slice inbox (POST /api/slice). The MineTerra
+// AutoCAD plugin polls that inbox and draws each new slice into the open map drawing,
+// so no file has to be saved and picked. Resolves to the server's reply
+// ({ ok, id, levels, polylines }); throws on a network or server error.
+export async function sendSliceToCad(sliceData, opts = {}) {
+    const { axisKey = 'z+' } = opts;
+    const out = buildCadSlicePayload(sliceData, axisKey);
+    if (!out) throw new Error('No slice data to send.');
+    const res = await fetch('/api/slice', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(out),
+    });
+    const reply = await res.json().catch(() => ({}));
+    if (!res.ok || !reply.ok) throw new Error(reply.error || `server answered ${res.status}`);
+    console.log(`[slicer] sent to CAD inbox: #${reply.id} — ${reply.levels} levels, ${reply.polylines} polylines`);
+    return reply;
+}
+
+// The MineTerraSlice payload both of the above send; null when there is nothing to send.
+export function buildCadSlicePayload(sliceData, axisKey = 'z+') {
+    const slices = sliceData?.slices;
+    if (!slices || slices.length === 0) return null;
+
+    const r = v => Math.round(v * 1e4) / 1e4;   // 0.1 mm is plenty and keeps the file small
+    return {
+        Format: 'MineTerraSlice',
+        Version: 1,
+        AxisKey: axisKey,                               // 'x+', 'y-', 'z+', …
+        Axis: sliceData.axis,                           // unit normal of the cutting planes
+        Step: sliceData.step,
+        Slices: slices.map(s => ({
+            Level: s.level,                             // plane: Axis · p = Level
+            Polylines: s.polylines
+                .filter(p => p.length >= 2)
+                .map(p => p.map(([x, y, z]) => [r(x), r(y), r(z)])),
+        })),
+    };
 }
 
 // ── exportDxf ─────────────────────────────────────────────────────────────────
